@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -40,43 +41,33 @@ def err(status: int, code: str, detail: str = "") -> JSONResponse:
 
 
 def _pdf_to_word(src: Path, out: Path) -> dict:
-    import pymupdf
-    import formulas
+    """In-process conversion (tests). The service runs word_job.py as a child process."""
+    from word_job import pdf_to_word
+    return pdf_to_word(src, out, TIMEOUT_S)
 
-    with pymupdf.open(src) as d:
-        if d.needs_pass:
-            raise PermissionError("encrypted")
-        # Math formulas (R-formulas): rebuilt as Word equations, or pictures as a fallback.
-        try:
-            plan = formulas.analyze(d)
-        except Exception:  # noqa: BLE001 - formulas must never break a conversion
-            plan = None
-    if plan is not None and not plan.all:
-        plan = None
+
+async def _pdf_to_word_job(src: Path, out: Path) -> dict:
+    """PDF → Word in a child process that is killed at the time limit, so a long file cannot
+    keep the CPU busy after its request has failed."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, str(Path(__file__).with_name("word_job.py")), str(src), str(out), str(TIMEOUT_S),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        _run_pdf2docx(src, out, plan)
-        return formulas.finish_docx(out, plan) if plan else {}
-    except Exception:
-        if plan is None:
-            raise
-        _run_pdf2docx(src, out, None)  # same conversion as before formulas existed
-        return {"fallback": 1}
-
-
-def _run_pdf2docx(src: Path, out: Path, plan) -> None:
-    import formulas
-    from pdf2docx import Converter
-
-    cv = Converter(str(src))
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), TIMEOUT_S)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode == 3:
+        raise PermissionError("encrypted")
+    if proc.returncode != 0 or not out.exists():
+        lines = (stderr or b"").decode(errors="ignore").strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else "conversion failed")
     try:
-        with formulas.active(plan):
-            # Office PDFs are single-column. pdf2docx's column detection mistakes the
-            # two-column letterhead (company / national motto) for a multi-column
-            # layout and emits multi-column section breaks, which makes Word reflow
-            # text across pages. A huge minimum section height disables it.
-            cv.convert(str(out), min_section_height=10000)
-    finally:
-        cv.close()
+        return json.loads(stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {}
 
 
 async def _libreoffice_to_pdf(src: Path, outdir: Path) -> Path:
@@ -158,7 +149,7 @@ async def convert(kind: str, request: Request):
         async with _lock:
             if kind == "pdf-to-word":
                 out = tmp / "output.docx"
-                fstats = await asyncio.wait_for(asyncio.to_thread(_pdf_to_word, src, out), TIMEOUT_S)
+                fstats = await _pdf_to_word_job(src, out)
             else:
                 out = await _libreoffice_to_pdf(src, tmp)
         data = out.read_bytes()

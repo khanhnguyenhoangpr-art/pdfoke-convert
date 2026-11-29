@@ -140,3 +140,20 @@ def test_figures_become_word_shapes(tmp_path):
 def test_no_figures_in_formula_documents():
     for name in ("word.pdf", "latex.pdf", "mathtype.pdf"):
         assert not any(r.shape_xml for r in regions(name))
+
+
+def test_deadline_leaves_pages_to_pdf2docx():
+    import time
+    with pymupdf.open(F / "word.pdf") as d:
+        assert formulas.analyze(d, deadline=time.monotonic() - 1).all == []
+
+
+def test_split_placeholder_is_joined():
+    # pdf2docx sometimes cuts a placeholder over two runs: QXF8|FXQ
+    from docx.oxml.ns import qn
+    from lxml import etree
+    w = formulas.W_NS
+    p = etree.fromstring(f'<w:p xmlns:w="{w}"><w:r><w:t>a QXF8</w:t></w:r><w:r><w:t>FX</w:t></w:r>'
+                         f'<w:r><w:t>Q b</w:t></w:r></w:p>')
+    formulas._heal_tokens(p, qn)
+    assert [t.text for t in p.iter(qn("w:t"))] == ["a QXF8FXQ", "", " b"]

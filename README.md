@@ -20,7 +20,9 @@ that service.
     brackets) becomes a picture cropped at the same size and place. Drawings (geometry figures,
     graphs; `figures.py`) are rebuilt as editable Word shape groups: each line, dash, curve and
     fill is a shape, labels are text boxes, and the picture is kept as `mc:Fallback` for readers
-    without shape groups. If anything fails, the file is converted the old way.
+    without shape groups. If anything fails, the file is converted the old way. Formula analysis
+    stops after a quarter of the time limit (later pages convert the plain way), and the whole
+    conversion runs in a child process (`word_job.py`) that is killed at the limit.
   - Word / Excel / PowerPoint → PDF with LibreOffice (headless), with metric-compatible fonts
     (Liberation, Carlito, Caladea) so layouts match Microsoft Office closely.
 - Files exist only in a per-request temporary folder that is deleted **before** the response is

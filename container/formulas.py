@@ -308,6 +308,16 @@ class Tok:
         return "".join(g.c or "?" for g in self.glyphs)
 
 
+def _has_stack(r) -> bool:
+    """Region holds something with material above/below it (bar, ∑, lim); cached by token count."""
+    key = (len(r["toks"]), len(r["bars"]))
+    if r.get("_sk") != key:
+        r["_sk"] = key
+        r["_st"] = bool(r["bars"]) or any(g.c in NARY for tt in r["toks"] for g in tt.glyphs) \
+            or any(tt.text.lower() in ("lim", "max", "min") for tt in r["toks"])
+    return r["_st"]
+
+
 def _tokens(glyphs: list[G], body: float) -> list[Tok]:
     toks, cur = [], []
     for g in glyphs:
@@ -428,20 +438,20 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
         cx, cy = (t.x0 + t.x1) / 2, (t.y0 + t.y1) / 2
         if x0 - 0.5 <= cx <= x1 + 0.5 and y0 - 0.5 <= cy <= y1 + 0.5:
             return True  # inside the region box
+        hgap = max(t.x0 - x1, x0 - t.x1)
+        vgap = max(t.y0 - y1, y0 - t.y1)
+        # every rule below needs the token within these gaps: skip the far ones cheaply
+        if hgap > 0.6 * body or (vgap > 0.45 * body and t.y1 > t.y0 and y1 > y0):
+            return False
         th = t.y1 - t.y0
         if t.kind == "text":
             # units glued to a formula (m/s², kg) — touching, short
             touching = max(t.x0 - x1, x0 - t.x1) <= 0.08 * body and _vov(t.y0, t.y1, y0, y1) >= 0.5 * th
             return touching and len(t.glyphs) <= 4 and all(g.c.isalpha() for g in t.glyphs)
-        th = t.y1 - t.y0
         vo = _vov(t.y0, t.y1, y0, y1)
-        hgap = max(t.x0 - x1, x0 - t.x1)
         if vo >= 0.35 * min(th, y1 - y0) and hgap <= 0.6 * body:
             return True
-        has_stack = bool(r["bars"]) or any(g.c in NARY for tt in r["toks"] for g in tt.glyphs) \
-            or any(tt.text.lower() in ("lim", "max", "min") for tt in r["toks"])
-        if has_stack and _vov(t.x0, t.x1, x0 - 1, x1 + 1) > 0.3 * (t.x1 - t.x0):
-            vgap = max(t.y0 - y1, y0 - t.y1)
+        if _has_stack(r) and _vov(t.x0, t.x1, x0 - 1, x1 + 1) > 0.3 * (t.x1 - t.x0):
             if vgap <= 0.45 * body:
                 return True
         return False
@@ -449,26 +459,32 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
     alive = [True] * len(regions)
     changed = True
     rounds = 0
+    dirty = set(range(len(regions)))  # regions that changed last round; the others were checked
     while changed and rounds < 30:
         changed = False
         rounds += 1
+        touched = set()
         # attach tokens
+        order = sorted(dirty)
         for t in toks:
             if id(t) in owner:
                 continue
-            for i, r in enumerate(regions):
+            for i in order:
+                r = regions[i]
                 if alive[i] and near(r, t):
                     r["toks"].append(t)
                     owner[id(t)] = i
                     grow(r, t.x0, t.y0, t.x1, t.y1)
+                    touched.add(i)
                     changed = True
                     break
+        dirty |= touched
         # merge regions that touch
         for i in range(len(regions)):
             if not alive[i]:
                 continue
             for j in range(i + 1, len(regions)):
-                if not alive[j]:
+                if not alive[j] or (i not in dirty and j not in dirty):
                     continue
                 a, b = regions[i]["box"], regions[j]["box"]
                 vo = _vov(a[1], a[3], b[1], b[3])
@@ -485,7 +501,10 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
                         owner[id(t)] = i
                     grow(ri, *rj["box"])
                     alive[j] = False
+                    touched.add(i)
+                    dirty.add(i)
                     changed = True
+        dirty = touched
 
     out = []
     rid = start_id
@@ -518,17 +537,36 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
         reg.display = len(band) == len(eqno) and (not eqno or re.match(r"^\(\d+[a-z]?(\.\d+)?\)$", "".join(g.c for g in sorted(eqno, key=lambda g: g.x0))) is not None)
     # drawings (geometry figures) → editable Word shapes
     try:
-        out += _figure_regions(page, pno, rid, body, glyphs, out)
+        figs = _figure_regions(page, pno, rid, body, glyphs, out)
     except Exception:  # noqa: BLE001 - a figure we cannot rebuild stays a pdf2docx picture
-        pass
-    return out
+        figs = []
+    if figs:
+        # formulas inside a drawing (a variation table) are its labels now
+        inside = {id(g) for f in figs for g in f.glyphs}
+        out = [r for r in out if not any(id(g) in inside for g in r.glyphs)]
+    return out + figs
 
 
 def _figure_regions(page, pno, rid, body, glyphs, regs):
     import figures
-    taken = {id(g) for r in regs for g in r.glyphs}
     out = []
-    for fig in figures.find_figures(page, body, glyphs, taken):
+    for fig in figures.find_figures(page, body, glyphs, set()):
+        # formula regions mostly inside the drawing join it as labels; ones only touching its
+        # edge keep their glyphs (and stay formulas)
+        box = fig["draw_rect"]
+        keep = {id(g) for r in regs for g in r.glyphs
+                if not box.contains(pymupdf.Point(r.rect.x0 + r.rect.width / 2, r.rect.y0 + r.rect.height / 2))}
+        seen, labels = set(), []
+        for g in fig["labels"]:
+            k = (round(g.x0, 1), round(g.oy, 1), g.c)
+            if id(g) in keep or k in seen:  # TikZ sometimes draws a node's text twice
+                continue
+            seen.add(k)
+            labels.append(g)
+        fig["labels"] = labels
+        fig["rect"] = pymupdf.Rect(box)
+        for g in labels:
+            fig["rect"] |= pymupdf.Rect(g.x0, g.y0, g.x1, g.y1)
         xml, cx, cy = figures.group_xml(fig, body)
         reg = Region(rid, pno, list(fig["labels"]), [], display=True, body=body, fixed_rect=fig["rect"],
                      shape_xml=xml, shape_cx=cx, shape_cy=cy, reason="figure")
@@ -959,7 +997,16 @@ def build(reg: Region, body: float):
 
 def _baseline(reg: Region):
     main = max((g.size for g in reg.glyphs if g.c not in NARY and g.c != "√"), default=reg.body)
-    bl = sorted(g.oy for g in reg.glyphs if g.size >= 0.85 * main and g.c not in NARY and g.c != "√")
+    gs = [g for g in reg.glyphs if g.size >= 0.85 * main and g.c not in NARY and g.c != "√"]
+    if reg.bars:
+        # glyphs above or below the widest bar are numerator/denominator: the text line runs
+        # through the bar (the math axis sits about 0.3 em above the baseline)
+        bar = max(reg.bars, key=lambda b: b.x1 - b.x0)
+        on_axis = [g for g in gs if g.vy0 < bar.y < g.vy1 or not (bar.x0 - 1 <= g.cx <= bar.x1 + 1)]
+        gs = on_axis
+        if not gs:
+            return bar.y + 0.3 * reg.body
+    bl = sorted(g.oy for g in gs)
     if bl:
         return bl[len(bl) // 2]
     return reg.rect.y1
@@ -977,29 +1024,56 @@ class Plan:
         return [r for rs in self.regions.values() for r in rs]
 
 
-def analyze(doc) -> Plan:
+OPERATOR_WORDS = re.compile(r"log|ln|lim|max|min|sin|cos|tan|cot|arc|exp|det|gcd|mod|sup|inf|đáy|xq|tp")
+
+
+def _texty(reg: Region) -> bool:
+    """Ordinary words (Vietnamese text swept into a region over several lines), not operators."""
+    run, words = [], 0
+    for g in sorted(reg.glyphs, key=lambda g: (round(g.oy), g.x0)) + [None]:
+        if g is not None and g.c.isalpha() and g.c.islower() and not _is_math_font(g.font):
+            run.append(g.c)
+            continue
+        if run:
+            words += len(OPERATOR_WORDS.sub("", "".join(run)))
+            run = []
+    return words >= 6
+
+
+def analyze(doc, deadline: float | None = None) -> Plan:
+    """Formula and figure regions per page. With a deadline (time.monotonic()), pages after it
+    are left to pdf2docx untouched, so a long file still converts in time."""
+    import time
+
     regions = {}
     rid = 0
     for pno, page in enumerate(doc):
+        if deadline is not None and time.monotonic() > deadline:
+            break
         if page.rotation:
             continue
         try:
             regs = find_regions(page, pno, rid)
         except Exception:  # noqa: BLE001 - never break the conversion over formulas
             regs = []
-        if not regs:
-            continue
+        kept = []
         for r in regs:
             if r.shape_xml is not None:
                 r.baseline = r.rect.y1
             else:
                 r.baseline = _baseline(r)
                 build(r, r.body)
+            if r.omml is None and r.shape_xml is None and _texty(r):
+                continue  # a picture would freeze words: leave them to pdf2docx
+            if r.shape_xml is None and not r.bars and all(g.size < 0.8 * r.body for g in r.glyphs):
+                continue  # only small print (the x→1⁻ under a lim that stayed text): leave it
             if r.omml is None:
                 clip = r.rect + (-1.5, -1.5, 1.5, 1.5)
                 r.png = page.get_pixmap(clip=clip, dpi=IMAGE_DPI, alpha=False).tobytes("png")
+            kept.append(r)
         rid += len(regs)
-        regions[pno] = regs
+        if kept:
+            regions[pno] = kept
     return Plan(regions)
 
 
@@ -1129,6 +1203,7 @@ def _swap_text(blocks, regs):
                 blocks.append(b)
                 own_lines.append((reg.baseline, b, line))
     blocks = _join_rows(blocks, body)
+    _drop_inner_spaces(blocks)
     by_token = {r.token: r for r in regs}
     for b in blocks:
         for ln in b.get("lines", []) if b.get("type", 0) == 0 else []:
@@ -1138,6 +1213,28 @@ def _swap_text(blocks, regs):
                     if reg is not None:
                         _pad_spaces(ln["spans"], sp, reg, body)
     return blocks
+
+
+def _drop_inner_spaces(blocks):
+    """Spaces inside a formula (TeX puts them between its parts) overlap the placeholder, and
+    pdf2docx then drops the placeholder with the whole formula."""
+    for b in blocks:
+        if b.get("type", 0) != 0:
+            continue
+        for ln in b["lines"]:
+            toks = [s["bbox"] for s in ln["spans"] if s["font"] == TOKEN_FONT]
+            if not toks:
+                continue
+            for sp in ln["spans"]:
+                if sp["font"] == TOKEN_FONT:
+                    continue
+                keep = [c for c in sp["chars"] if not (c["c"].isspace() and any(
+                    t[0] < (c["bbox"][0] + c["bbox"][2]) / 2 < t[2] for t in toks))]
+                if len(keep) != len(sp["chars"]):
+                    sp["chars"] = keep
+                    if keep:
+                        sp["bbox"] = _chars_bbox(keep)
+            ln["spans"] = [sp for sp in ln["spans"] if sp["chars"]]
 
 
 def _pad_spaces(spans, token, reg, body):
@@ -1232,6 +1329,10 @@ def install_hooks():
                 pr = pymupdf.Rect(p["rect"])
                 if any(rc.contains(pr) for rc in rects):
                     continue
+                # a bar reaching into a formula (√ overline over two regions) would be read as
+                # underline/strike-through and cut the placeholder apart
+                if pr.height <= 2 and any(rc.intersects(pr) for rc in rects):
+                    continue
                 out.append(p)
             return out
 
@@ -1246,7 +1347,26 @@ def install_hooks():
 
     RawPageFitz._preprocess_text = _preprocess_text
     RawPageFitz._init_paths = _init_paths
+    _patch_next_id()
     _patched = True
+
+
+def _patch_next_id():
+    """python-docx finds a free drawing id by scanning the whole document for every picture,
+    which is quadratic on long files (seconds for a few hundred pictures). Scan once per part,
+    then count up."""
+    from docx.parts.story import StoryPart
+
+    orig = StoryPart.next_id
+
+    def next_id(self):
+        n = self.__dict__.get("_pdfoke_next_id")
+        if n is None:
+            n = orig.fget(self)
+        self.__dict__["_pdfoke_next_id"] = n + 1
+        return n
+
+    StoryPart.next_id = property(next_id)
 
 
 @contextmanager
@@ -1282,6 +1402,7 @@ def finish_docx(path, plan: Plan) -> dict:
     seen = set()
     paras = [p for p in body.iter(qn("w:p")) if "QXF" in "".join(t.text or "" for t in p.iter(qn("w:t")))]
     for p in paras:
+        _heal_tokens(p, qn)
         # 1. split runs around placeholders, leave a marker element for each formula
         for r in list(p.iter(qn("w:r"))):
             txt = "".join(t.text or "" for t in r.iter(qn("w:t")))
@@ -1401,6 +1522,40 @@ def finish_docx(path, plan: Plan) -> dict:
     return stats
 
 
+def _heal_tokens(p, qn):
+    """pdf2docx sometimes splits a placeholder over two runs (QXF8|FXQ): join it back into the
+    first run so it is found."""
+    runs = [(r, r.find(qn("w:t"))) for r in p.iter(qn("w:r"))]
+    runs = [(r, t) for r, t in runs if t is not None]
+    texts = [t.text or "" for _, t in runs]
+    joined = "".join(texts)
+    starts, pos = [], 0
+    for x in texts:
+        starts.append(pos)
+        pos += len(x)
+
+    def at(i):  # run index holding character i
+        k = 0
+        while k + 1 < len(starts) and starts[k + 1] <= i:
+            k += 1
+        return k
+
+    for m in reversed(list(TOKEN_RE.finditer(joined))):
+        a, b = at(m.start()), at(m.end() - 1)
+        if a == b:
+            continue
+        sa = m.start() - starts[a]
+        eb = m.end() - starts[b]
+        texts[a] = texts[a][:sa] + m.group(0)
+        for k in range(a + 1, b):
+            texts[k] = ""
+        texts[b] = texts[b][eb:]
+    for (_, t), x in zip(runs, texts):
+        if (t.text or "") != x:
+            t.text = x
+            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+
+
 def _space_run(qn):
     from lxml import etree
     r = etree.Element(qn("w:r"))
@@ -1465,14 +1620,31 @@ def _center(p, qn):
         ppr.append(jc)
 
 
+def _next_shape_id(d) -> int:
+    """Unique wp:docPr id. python-docx scans the whole document for each picture (slow on long
+    files): scan once, then count."""
+    n = getattr(d, "_pdfoke_shape_id", None)
+    if n is None:
+        ids = [int(x) for x in d.element.body.xpath("//wp:docPr/@id") if str(x).isdigit()]
+        n = max(ids + [0])
+    n += 1
+    d._pdfoke_shape_id = n
+    return n
+
+
 def _picture_run(d, p, reg, qn):
+    from docx.oxml import OxmlElement
+    from docx.oxml.shape import CT_Inline
     from docx.shared import Pt
-    from docx.text.run import Run
     from lxml import etree
 
-    from docx.oxml import OxmlElement
     nr = OxmlElement("w:r")
-    Run(nr, _ParaShim(p, d)).add_picture(io.BytesIO(reg.png), width=Pt(reg.rect.width + 3))
+    rid, image = d.part.get_or_add_image(io.BytesIO(reg.png))
+    cx, cy = image.scaled_dimensions(Pt(reg.rect.width + 3), None)
+    inline = CT_Inline.new_pic_inline(_next_shape_id(d), rid, image.filename, cx, cy)
+    drawing = OxmlElement("w:drawing")
+    drawing.append(inline)
+    nr.append(drawing)
     drop = (reg.rect.y1 + 1.5) - reg.baseline
     if drop > 0.5:  # sit the picture on the text baseline like the original
         rpr = etree.Element(qn("w:rPr"))
@@ -1490,17 +1662,9 @@ def _shape_run(d, p, reg, qn):
     pic = _picture_run(d, p, reg, qn)
     drawing = pic.find(qn("w:drawing"))
     fallback = etree.tostring(drawing, encoding="unicode") if drawing is not None else None
-    ids = [int(x.get("id")) for x in d.element.body.iter("{%s}docPr" % figures.NS["wp"]) if (x.get("id") or "").isdigit()]
-    _shape_run.n = max(ids + [getattr(_shape_run, "n", 1000)]) + 1
-    return etree.fromstring(figures.run_xml(reg.shape_xml, reg.shape_cx, reg.shape_cy, _shape_run.n, fallback))
+    return etree.fromstring(figures.run_xml(reg.shape_xml, reg.shape_cx, reg.shape_cy, _next_shape_id(d), fallback))
 
 
-class _ParaShim:
-    """Minimal parent for docx.text.run.Run so add_picture can find the document part."""
-
-    def __init__(self, p, d):
-        self._p = p
-        self.part = d.part
 
 
 def _clone_run(r, text):
