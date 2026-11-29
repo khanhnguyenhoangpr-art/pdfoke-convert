@@ -39,20 +39,42 @@ def err(status: int, code: str, detail: str = "") -> JSONResponse:
     return JSONResponse({"code": code, "detail": detail[:300]}, status_code=status)
 
 
-def _pdf_to_word(src: Path, out: Path) -> None:
+def _pdf_to_word(src: Path, out: Path) -> dict:
     import pymupdf
-    from pdf2docx import Converter
+    import formulas
 
     with pymupdf.open(src) as d:
         if d.needs_pass:
             raise PermissionError("encrypted")
+        # Math formulas (R-formulas): rebuilt as Word equations, or pictures as a fallback.
+        try:
+            plan = formulas.analyze(d)
+        except Exception:  # noqa: BLE001 - formulas must never break a conversion
+            plan = None
+    if plan is not None and not plan.all:
+        plan = None
+    try:
+        _run_pdf2docx(src, out, plan)
+        return formulas.finish_docx(out, plan) if plan else {}
+    except Exception:
+        if plan is None:
+            raise
+        _run_pdf2docx(src, out, None)  # same conversion as before formulas existed
+        return {"fallback": 1}
+
+
+def _run_pdf2docx(src: Path, out: Path, plan) -> None:
+    import formulas
+    from pdf2docx import Converter
+
     cv = Converter(str(src))
     try:
-        # Office PDFs are single-column. pdf2docx's column detection mistakes the
-        # two-column letterhead (company / national motto) for a multi-column
-        # layout and emits multi-column section breaks, which makes Word reflow
-        # text across pages. A huge minimum section height disables it.
-        cv.convert(str(out), min_section_height=10000)
+        with formulas.active(plan):
+            # Office PDFs are single-column. pdf2docx's column detection mistakes the
+            # two-column letterhead (company / national motto) for a multi-column
+            # layout and emits multi-column section breaks, which makes Word reflow
+            # text across pages. A huge minimum section height disables it.
+            cv.convert(str(out), min_section_height=10000)
     finally:
         cv.close()
 
@@ -125,6 +147,7 @@ async def convert(kind: str, request: Request):
 
     started = time.monotonic()
     size_in = len(body)
+    fstats = None
     if kind == "edit-text":
         return await _edit_text(body, name, started)
     tmp = Path(tempfile.mkdtemp(prefix="cv-"))
@@ -135,7 +158,7 @@ async def convert(kind: str, request: Request):
         async with _lock:
             if kind == "pdf-to-word":
                 out = tmp / "output.docx"
-                await asyncio.wait_for(asyncio.to_thread(_pdf_to_word, src, out), TIMEOUT_S)
+                fstats = await asyncio.wait_for(asyncio.to_thread(_pdf_to_word, src, out), TIMEOUT_S)
             else:
                 out = await _libreoffice_to_pdf(src, tmp)
         data = out.read_bytes()
@@ -148,7 +171,8 @@ async def convert(kind: str, request: Request):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)  # delete immediately, before responding
 
-    print(f"{kind} in={size_in} out={len(data)} ms={int((time.monotonic()-started)*1000)}", flush=True)
+    extra = "".join(f" {k}={v}" for k, v in (fstats or {}).items() if v) if kind == "pdf-to-word" else ""
+    print(f"{kind} in={size_in} out={len(data)} ms={int((time.monotonic()-started)*1000)}{extra}", flush=True)
     stem = Path(name).stem or "file"
     return Response(
         data,
