@@ -17,8 +17,10 @@ that service.
     and put back as native Word equations (OMML): fractions, roots, sub/superscripts, ∑ ∫ ∏ with
     limits, lim, vector accents, from Word/Cambria Math, MathType (Times + Symbol, radicals drawn
     as lines) and LaTeX (Computer Modern) PDFs. What cannot be rebuilt safely (matrices, big
-    brackets) becomes a picture cropped at the same size and place. If anything fails, the file
-    is converted the old way.
+    brackets) becomes a picture cropped at the same size and place. Drawings (geometry figures,
+    graphs; `figures.py`) are rebuilt as editable Word shape groups: each line, dash, curve and
+    fill is a shape, labels are text boxes, and the picture is kept as `mc:Fallback` for readers
+    without shape groups. If anything fails, the file is converted the old way.
   - Word / Excel / PowerPoint → PDF with LibreOffice (headless), with metric-compatible fonts
     (Liberation, Carlito, Caladea) so layouts match Microsoft Office closely.
 - Files exist only in a per-request temporary folder that is deleted **before** the response is

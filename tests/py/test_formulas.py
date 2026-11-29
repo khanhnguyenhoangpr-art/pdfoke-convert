@@ -1,6 +1,7 @@
 """Math formulas in PDF → Word (R-formulas). Fixtures in fixtures/formulas/:
 latex.pdf (pdflatex, Computer Modern), word.pdf (Word equations rendered by LibreOffice),
-mathtype.pdf (Times + Symbol, radicals drawn as lines; make_mathtype.py), geometry.pdf (pyramid figure + solution; make_geometry.py)."""
+mathtype.pdf (Times + Symbol, radicals drawn as lines; make_mathtype.py), geometry.pdf (pyramid figure + solution; make_geometry.py),
+figures2.pdf (circle beside text, function graph with a shaded area; make_figures2.py)."""
 import sys, pathlib, zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "container"))
@@ -112,3 +113,30 @@ def test_geometry_figure_labels_stay_put():
     assert "a√3" not in texts
     sol = by_text(regs, "V=")
     assert sol.omml and "<m:degHide" in sol.omml and "<m:sSub>" in sol.omml and "ABCD" in sol.omml
+
+
+def test_figures_become_word_shapes(tmp_path):
+    # geometry figures are rebuilt as Word drawing groups (lines, dashes, curves, fills) with the
+    # labels as text boxes; old readers get the picture through mc:Fallback
+    import re
+    for name, n in (("geometry.pdf", 1), ("figures2.pdf", 2)):
+        xml, stats = convert(name, tmp_path)
+        assert stats["figures"] == n and stats["missing"] == 0
+        assert xml.count("<wpg:wgp>") == n and xml.count("<mc:Fallback>") == n
+        boxes = re.findall(r"<w:txbxContent>(.*?)</w:txbxContent>", xml, re.S)
+        labels = ["".join(re.findall(r"<w:t[^>]*>([^<]*)", b)) for b in boxes]
+        if name == "geometry.pdf":
+            assert {"S", "A", "B", "C", "D", "a√3"} <= set(labels)
+            assert 'prstDash val="dash"' in xml
+            # the label no longer floats as body text
+            body = re.sub(r"<wpg:wgp>.*?</wpg:wgp>", "", xml, flags=re.S)
+            assert not re.search(r"<w:t[^>]*>S</w:t>", body)
+        else:
+            assert "2R" in labels and "O" in labels and "<a:cubicBezTo>" in xml
+            assert 'srgbClr val="CCCCCC"' in xml  # the shaded area keeps its fill
+            assert 'w:hRule="exact"' not in xml  # the row beside the circle may grow
+
+
+def test_no_figures_in_formula_documents():
+    for name in ("word.pdf", "latex.pdf", "mathtype.pdf"):
+        assert not any(r.shape_xml for r in regions(name))

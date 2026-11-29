@@ -133,9 +133,15 @@ class Region:
     body: float = 10.0
     space_before: bool = False
     space_after: bool = False
+    fixed_rect: object = None  # figures: the drawing's box
+    shape_xml: str | None = None  # figures: Word drawing group (figures.group_xml)
+    shape_cx: int = 0
+    shape_cy: int = 0
 
     @property
     def rect(self):
+        if self.fixed_rect is not None:
+            return pymupdf.Rect(self.fixed_rect)
         xs0 = [g.x0 for g in self.glyphs] + [b.x0 for b in self.bars]
         xs1 = [g.x1 for g in self.glyphs] + [b.x1 for b in self.bars]
         ys0 = [min(g.y0, g.vy0) for g in self.glyphs] + [b.y - 0.5 for b in self.bars]
@@ -510,6 +516,24 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
         band = [g for g in rest if _vov(g.vy0, g.vy1, rc.y0, rc.y1) > 0.3 * (g.vy1 - g.vy0)]
         eqno = [g for g in band if g.x0 - rc.x1 > 2.5 * body]
         reg.display = len(band) == len(eqno) and (not eqno or re.match(r"^\(\d+[a-z]?(\.\d+)?\)$", "".join(g.c for g in sorted(eqno, key=lambda g: g.x0))) is not None)
+    # drawings (geometry figures) → editable Word shapes
+    try:
+        out += _figure_regions(page, pno, rid, body, glyphs, out)
+    except Exception:  # noqa: BLE001 - a figure we cannot rebuild stays a pdf2docx picture
+        pass
+    return out
+
+
+def _figure_regions(page, pno, rid, body, glyphs, regs):
+    import figures
+    taken = {id(g) for r in regs for g in r.glyphs}
+    out = []
+    for fig in figures.find_figures(page, body, glyphs, taken):
+        xml, cx, cy = figures.group_xml(fig, body)
+        reg = Region(rid, pno, list(fig["labels"]), [], display=True, body=body, fixed_rect=fig["rect"],
+                     shape_xml=xml, shape_cx=cx, shape_cy=cy, reason="figure")
+        rid += 1
+        out.append(reg)
     return out
 
 
@@ -966,8 +990,11 @@ def analyze(doc) -> Plan:
         if not regs:
             continue
         for r in regs:
-            r.baseline = _baseline(r)
-            build(r, r.body)
+            if r.shape_xml is not None:
+                r.baseline = r.rect.y1
+            else:
+                r.baseline = _baseline(r)
+                build(r, r.body)
             if r.omml is None:
                 clip = r.rect + (-1.5, -1.5, 1.5, 1.5)
                 r.png = page.get_pixmap(clip=clip, dpi=IMAGE_DPI, alpha=False).tobytes("png")
@@ -1247,7 +1274,7 @@ def finish_docx(path, plan: Plan) -> dict:
     from lxml import etree
 
     regs = {r.id: r for r in plan.all}
-    stats = {"equations": 0, "images": 0, "missing": 0}
+    stats = {"equations": 0, "images": 0, "figures": 0, "missing": 0}
     if not regs:
         return stats
     d = docx.Document(str(path))
@@ -1317,7 +1344,10 @@ def finish_docx(path, plan: Plan) -> dict:
                     sp = etree.SubElement(target, qn("w:r"))
                     etree.SubElement(sp, qn("w:t")).text = EMSP
                     sp.find(qn("w:t")).set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                if reg.omml is not None:
+                if reg.shape_xml is not None:
+                    target.append(_shape_run(d, target, reg, qn))
+                    stats["figures"] += 1
+                elif reg.omml is not None:
                     target.append(etree.fromstring(f'<m:oMath xmlns:m="{M_NS}" xmlns:w="{W_NS}">{reg.omml}</m:oMath>'))
                     stats["equations"] += 1
                 else:
@@ -1331,6 +1361,7 @@ def finish_docx(path, plan: Plan) -> dict:
                 p.remove(c)
             fill(p, kids)
             _relax_spacing(p, qn)
+            _free_row(p, qn)
             continue
         # split the paragraph: text before / centred formula row / text after
         anchor = p
@@ -1345,6 +1376,10 @@ def finish_docx(path, plan: Plan) -> dict:
                 _center(np_, qn)
             fill(np_, items, display_row=(kind == "disp"))
             _relax_spacing(np_, qn)
+            if not first:
+                _set_before(np_, qn, 0)  # the original gap is above the first part only
+            if kind == "disp":
+                _fit_figure(np_, [regs[int(c.get("id"))] for c in items if c.tag == PH], qn, first)
             if kind == "disp":
                 maths = np_.findall(f"{{{M_NS}}}oMath")
                 if len(maths) == 1 and len(np_.findall(qn("w:r"))) == 0:
@@ -1354,6 +1389,7 @@ def finish_docx(path, plan: Plan) -> dict:
             anchor.addnext(np_)
             anchor = np_
             first = False
+        _free_row(p, qn)
         if not first:
             p.getparent().remove(p)
         else:
@@ -1446,6 +1482,19 @@ def _picture_run(d, p, reg, qn):
     return nr
 
 
+def _shape_run(d, p, reg, qn):
+    """The figure as a Word drawing group; the picture stays as mc:Fallback."""
+    import figures
+    from lxml import etree
+
+    pic = _picture_run(d, p, reg, qn)
+    drawing = pic.find(qn("w:drawing"))
+    fallback = etree.tostring(drawing, encoding="unicode") if drawing is not None else None
+    ids = [int(x.get("id")) for x in d.element.body.iter("{%s}docPr" % figures.NS["wp"]) if (x.get("id") or "").isdigit()]
+    _shape_run.n = max(ids + [getattr(_shape_run, "n", 1000)]) + 1
+    return etree.fromstring(figures.run_xml(reg.shape_xml, reg.shape_cx, reg.shape_cy, _shape_run.n, fallback))
+
+
 class _ParaShim:
     """Minimal parent for docx.text.run.Run so add_picture can find the document part."""
 
@@ -1473,6 +1522,36 @@ def _clone_run(r, text):
         t.text = text
         t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     return nr
+
+
+def _set_before(p, qn, twips):
+    sp = p.find(qn("w:pPr") + "/" + qn("w:spacing"))
+    if sp is not None and sp.get(qn("w:before")) is not None:
+        sp.set(qn("w:before"), str(max(0, int(twips))))
+
+
+def _fit_figure(p, rows, qn, first):
+    """pdf2docx sees a figure as one tall line: its height went into the space above it."""
+    figs = [r for r in rows if r.shape_xml is not None]
+    sp = p.find(qn("w:pPr") + "/" + qn("w:spacing"))
+    if not figs or sp is None:
+        return
+    h = max(r.rect.height for r in figs) * 20
+    line = int(sp.get(qn("w:line")) or 240) if sp.get(qn("w:lineRule")) in ("exact", "atLeast") else 0
+    if first:
+        _set_before(p, qn, int(sp.get(qn("w:before")) or 0) - max(0, h - line))
+    sp.set(qn("w:line"), "240")
+    sp.set(qn("w:lineRule"), "auto")
+
+
+def _free_row(p, qn):
+    """A table row with a fixed height would clip a formula or figure taller than the text was."""
+    tr = next((a for a in p.iterancestors(qn("w:tr"))), None)
+    if tr is None:
+        return
+    for h in tr.iter(qn("w:trHeight")):
+        if h.get(qn("w:hRule")) == "exact":
+            h.set(qn("w:hRule"), "atLeast")
 
 
 def _relax_spacing(p, qn):
