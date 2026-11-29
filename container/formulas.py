@@ -227,7 +227,7 @@ def page_glyphs(page) -> list[G]:
 def page_bars(page, body: float):
     """Thin horizontal rules (fraction bars, radical overlines), radicals drawn as lines
     (MathType, Equation Editor 3) and other small paths."""
-    bars, others, radicals = [], [], []
+    bars, others, radicals, figures = [], [], [], []
     pw = page.rect.width
     for d in page.get_drawings():
         r = d["rect"]
@@ -240,9 +240,25 @@ def page_bars(page, body: float):
         rad = _drawn_radical(d, body)
         if rad:
             radicals.append(rad)
+            continue
+        if _is_figure(d, body):
+            figures.append(r)
         elif w <= 0.45 * pw and h <= 6 * body:
             others.append(tuple(r))
-    return bars, others, radicals
+    return bars, others, radicals, figures
+
+
+def _is_figure(d, body) -> bool:
+    """Part of a drawing (geometry figure, graph): slanted lines or curves, not table rules."""
+    r = d["rect"]
+    if max(r.width, r.height) < 2 * body:
+        return False
+    for it in d["items"]:
+        if it[0] == "c":
+            return True
+        if it[0] == "l" and abs(it[1].x - it[2].x) > 1 and abs(it[1].y - it[2].y) > 1:
+            return True
+    return False
 
 
 def _drawn_radical(d, body):
@@ -306,7 +322,8 @@ def _tokens(glyphs: list[G], body: float) -> list[Tok]:
         size = max(g.size for g in gs)
         if any(_strong_char(g.c) or (_is_math_font(g.font) and g.c not in ".,;:") for g in gs):
             t.kind = "strong"
-        elif size <= 0.82 * body and (len(txt) <= 3 or txt.lower() in FUNCS or ATTACH_RE.match(txt)):
+        elif size <= 0.82 * body and (len(txt) <= 3 or txt.lower() in FUNCS or ATTACH_RE.match(txt)
+                                       or (len(txt) <= 6 and txt.isalnum())):
             t.kind = "script"
         elif ATTACH_RE.match(txt) or txt.lower() in FUNCS or (all(g.italic for g in gs) and len(txt) <= 3):
             t.kind = "attach"
@@ -328,7 +345,7 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
             k = round(g.size * 2) / 2
             sizes[k] = sizes.get(k, 0) + 1
     body = max(sizes, key=sizes.get) if sizes else 10.0
-    bars, others, radicals = page_bars(page, body)
+    bars, others, radicals, figures = page_bars(page, body)
     for g, b, _ in radicals:
         glyphs.append(g)
         bars.append(b)
@@ -475,6 +492,10 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
             continue
         if not _worth_it(reg, body):
             continue
+        # labels inside a drawing (a√3 beside an edge of a pyramid) stay where pdf2docx puts them
+        rr = reg.rect
+        if any(f.intersects(rr) for f in figures):
+            continue
         rect = reg.rect
         reg.other_paths = [o for o in others if rect.x0 - 1 <= o[0] and o[2] <= rect.x1 + 1
                            and rect.y0 - 1 <= o[1] and o[3] <= rect.y1 + 1]
@@ -575,7 +596,7 @@ def parse(items, body: float):
             inner = [i for i in rest if i is not rad and b.x0 - 0.5 <= _cx(i) <= b.x1 + 1 and b.y < _cy(i) <= rad.vy1 + 1]
             inner_bars = [x for x in bars if b.x0 - 0.5 <= x.x0 and x.x1 <= b.x1 + 1 and b.y < x.y <= rad.vy1 + 1]
             deg = [i for i in rest if i is not rad and i not in inner and isinstance(i, G) and i.size <= 0.85 * rad.size
-                   and i.x1 <= rad.cx + 1 and i.x0 >= rad.x0 - 0.6 * body and _cy(i) < rad.cy]
+                   and i.x1 <= rad.x1 + 1 and i.x0 >= rad.x0 - 1 and _cy(i) < rad.cy]
             if not inner:
                 raise Fail("empty radical")
             node = ("rad", parse(deg, body) if deg else None, parse(inner + inner_bars, body))

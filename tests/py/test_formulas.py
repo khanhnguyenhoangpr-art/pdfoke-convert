@@ -1,6 +1,6 @@
 """Math formulas in PDF → Word (R-formulas). Fixtures in fixtures/formulas/:
 latex.pdf (pdflatex, Computer Modern), word.pdf (Word equations rendered by LibreOffice),
-mathtype.pdf (Times + Symbol, radicals drawn as lines; make_mathtype.py)."""
+mathtype.pdf (Times + Symbol, radicals drawn as lines; make_mathtype.py), geometry.pdf (pyramid figure + solution; make_geometry.py)."""
 import sys, pathlib, zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "container"))
@@ -102,3 +102,13 @@ def test_omml_is_valid_xml():
         for r in regions(name):
             if r.omml:
                 etree.fromstring(f'<m:oMath xmlns:m="{formulas.M_NS}" xmlns:w="{formulas.W_NS}">{r.omml}</m:oMath>')
+
+
+def test_geometry_figure_labels_stay_put():
+    # a√3 written beside an edge of the pyramid is part of the figure, not a formula to move;
+    # a³√3 in the solution is a power then a square root (the ³ is not the root's index)
+    regs = regions("geometry.pdf")
+    texts = ["".join(g.c for g in r.glyphs) for r in regs]
+    assert "a√3" not in texts
+    sol = by_text(regs, "V=")
+    assert sol.omml and "<m:degHide" in sol.omml and "<m:sSub>" in sol.omml and "ABCD" in sol.omml
