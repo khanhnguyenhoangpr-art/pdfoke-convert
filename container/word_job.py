@@ -5,6 +5,7 @@ cannot be stopped, and a stuck pdf2docx thread would slow every later request in
 container. Prints one JSON line with the stats; exit code 3 = encrypted PDF.
 """
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -37,12 +38,42 @@ def pdf_to_word(src: Path, out: Path, budget_s: float = 180) -> dict:
         return {"fallback": 1}
 
 
+# PostScript names of fonts that the PDF does not embed: Word knows only the family name and
+# would replace the font, which rewraps the text and pushes lines onto extra pages.
+WORD_FONTS = {"TimesNewRoman": "Times New Roman", "Arial": "Arial", "CourierNew": "Courier New"}
+
+
+def word_font(name: str) -> str:
+    base = re.sub(r"^[A-Z]{6}\+", "", name)
+    m = re.fullmatch(r"(TimesNewRoman|Arial|CourierNew)(PS)?(MT)?([-,](Bold|Italic|BoldItalic)(MT)?)?", base)
+    return WORD_FONTS[m[1]] if m else name
+
+
+def _use_word_font_names() -> None:
+    from pdf2docx.page.RawPage import RawPage
+
+    if hasattr(RawPage, "_pdfoke_fonts"):
+        return
+    orig = RawPage.process_font
+
+    def process_font(self, fonts):
+        orig(self, fonts)
+        for line in self.blocks:
+            for span in line.spans:
+                if getattr(span, "font", None):
+                    span.font = word_font(span.font)
+
+    RawPage.process_font = process_font
+    RawPage._pdfoke_fonts = True
+
+
 def run_pdf2docx(src: Path, out: Path, plan) -> None:
     import formulas
     import speedups
     from pdf2docx import Converter
 
     speedups.install()
+    _use_word_font_names()
 
     cv = Converter(str(src))
     try:
@@ -57,7 +88,9 @@ def run_pdf2docx(src: Path, out: Path, plan) -> None:
 
 
 if __name__ == "__main__":
+    import gc
     import logging
+    gc.set_threshold(200_000, 20, 100)  # short-lived process: the default scans cost a lot of time
     logging.disable(logging.CRITICAL)  # pdf2docx logs every page; keep the container log quiet
     try:
         stats = pdf_to_word(Path(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3]))

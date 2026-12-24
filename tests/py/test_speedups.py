@@ -61,3 +61,25 @@ def test_big_table_converts_quickly(tmp_path):
     table = Document(str(out)).tables[0]
     assert [[c.text.strip() for c in row.cells] for row in table.rows] == [
         [f"r{r}c{c}" for c in range(cols)] for r in range(rows)]
+
+
+def test_rect_shortcuts_match_pymupdf():
+    """The patched Rect methods answer as the originals do, checked in a fresh process."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+import itertools, pymupdf
+import speedups
+R = pymupdf.Rect
+v = [R(), R(0, 0, 10, 10), R(10, 0, 20, 10), R(5, 5, 15, 15), R(3, 3, 3, 9), R(9, 9, 2, 2),
+     R(-5, -5, 0, 0), pymupdf.INFINITE_RECT(), pymupdf.EMPTY_RECT()]
+def answers():
+    out = [bool(a) for a in v] + [tuple(R(a)) for a in v] + [tuple(R(*map(float, a))) for a in v]
+    return out + [a.intersects(b) for a, b in itertools.product(v, v)]
+before = answers()
+speedups.install()
+assert answers() == before
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(speedups.__file__).parent)

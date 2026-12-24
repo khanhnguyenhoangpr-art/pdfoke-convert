@@ -77,6 +77,7 @@ def install():
         return
     _patch_grouping()
     _patch_overlap_tests()
+    _patch_cell_contents()
     _patch_shapes()
     _patch_table_cells()
     _patched = True
@@ -131,6 +132,54 @@ def _patch_overlap_tests():
 
     Element.contains = contains
     Element.get_main_bbox = get_main_bbox
+
+    rect = pymupdf.Rect
+    orig_intersects = rect.intersects
+
+    def intersects(self, x):
+        # no common area is a plain comparison; the original handles everything else
+        if type(x) is rect and not (self.x0 < x.x1 and x.x0 < self.x1
+                                    and self.y0 < x.y1 and x.y0 < self.y1):
+            return False
+        return orig_intersects(self, x)
+
+    rect.intersects = intersects
+
+    # most Rects are copies or made from four floats: skip the general argument parsing
+    orig_init = rect.__init__
+
+    def __init__(self, *args, **kw):
+        if not kw:
+            if len(args) == 1 and type(args[0]) is rect:
+                r = args[0]
+                self.x0, self.y0, self.x1, self.y1 = r.x0, r.y0, r.x1, r.y1
+                return
+            if len(args) == 4 and all(type(a) is float for a in args):
+                self.x0, self.y0, self.x1, self.y1 = args
+                return
+        orig_init(self, *args, **kw)
+
+    rect.__init__ = __init__
+    rect.__bool__ = lambda self: bool(self.x0 or self.y0 or self.x1 or self.y1)
+
+
+def _patch_cell_contents():
+    """Each table cell looks at every line and shape of the page: skip the far ones first."""
+    from pdf2docx.layout.Layout import Layout
+
+    def assign_blocks(self, blocks):
+        for block in blocks:
+            if not _apart(self.bbox, block.bbox):
+                self._assign_block(block)
+
+    def assign_shapes(self, shapes):
+        box = self.working_bbox
+        for shape in shapes:
+            if box.intersects(shape.bbox):
+                self.shapes.append(shape)
+
+    Layout.assign_blocks = assign_blocks
+    Layout.assign_shapes = assign_shapes
 
 
 def _patch_shapes():
