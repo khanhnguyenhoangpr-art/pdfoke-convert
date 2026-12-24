@@ -39,7 +39,10 @@ def pdf_to_word(src: Path, out: Path, budget_s: float = 180) -> dict:
 
 def run_pdf2docx(src: Path, out: Path, plan) -> None:
     import formulas
+    import speedups
     from pdf2docx import Converter
+
+    speedups.install()
 
     cv = Converter(str(src))
     try:
