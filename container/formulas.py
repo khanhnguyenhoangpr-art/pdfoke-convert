@@ -393,8 +393,9 @@ def find_regions(page, pno: int, start_id: int = 0) -> list[Region]:
 
     # fraction bars: glyphs above and below inside the bar's span; radical overlines: √ at left
     used_bars = []
+    roots = [g for g in glyphs if g.c == "√"]
     for b in bars:
-        rad = any(g.c == "√" and abs(g.x1 - b.x0) <= 2.5 and abs(b.y - g.vy0) <= max(2.5, 0.3 * g.size) for g in glyphs)
+        rad = any(abs(g.x1 - b.x0) <= 2.5 and abs(b.y - g.vy0) <= max(2.5, 0.3 * g.size) for g in roots)
         if rad:
             used_bars.append(b)
             continue
